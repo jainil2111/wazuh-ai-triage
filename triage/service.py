@@ -1,0 +1,193 @@
+"""The triage loop: read new alerts -> filter -> group into incidents -> save. Runs as a systemd service."""
+
+import json
+import logging
+import signal
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+from . import __version__
+from . import alerts as A
+from .config import read_password
+from .correlate import Correlator
+from .indexer import Indexer, IndexerError
+from .store import Store, state_age_seconds
+
+log = logging.getLogger("triage")
+
+# Only these alert fields are read (never the whole alert, e.g. no full_log)
+SOURCE_FIELDS = ["@timestamp", "timestamp", "id", "rule.id", "rule.level", "rule.description", "rule.groups",
+                 "rule.mitre.id", "rule.mitre.tactic", "agent.id", "agent.name", "agent.ip",
+                 "data.srcip", "data.src_ip", "data.srcuser", "data.dstuser",
+                 "data.win.eventdata.ipAddress", "data.win.eventdata.targetUserName"]
+MAX_RECENT_IDS = 20000
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def _ms(dt):
+    return int(dt.timestamp() * 1000)
+
+
+class Triage:
+    def __init__(self, cfg, indexer, now=utcnow):
+        self.cfg = cfg
+        self.ix = indexer
+        self.store = Store(indexer, cfg)
+        self.now = now
+        self.corr = None
+        self.state = {}
+
+    def start(self):
+        self.store.setup()
+        self.state = self.store.load_state()
+        self.corr = Correlator(self.cfg, self.store.load_open())
+        log.info("started: %d open incident(s) restored, checkpoint %s",
+                 len(self.corr.open), self.state.get("checkpoint") or "none (first start)")
+
+    # -- one cycle
+    def _scan(self, extra_filter, search_after, recent, out):
+        """Page through alerts (oldest first); add unseen ones to out. Returns the last sort key read."""
+        cfg = self.cfg
+        body = {
+            "size": cfg["batch_size"],
+            "sort": [{"@timestamp": {"order": "asc"}}, {"id": {"order": "asc", "unmapped_type": "keyword"}}],
+            "_source": SOURCE_FIELDS,
+            "query": {"bool": {"filter": [{"range": {"rule.level": {"gte": cfg["min_level"]}}}] + extra_filter}},
+        }
+        if search_after:
+            body["search_after"] = search_after
+        last = None
+        for _ in range(cfg["max_batches_per_cycle"]):
+            hits = self.ix.search(cfg["alerts_index"], body).get("hits", {}).get("hits", [])
+            for h in hits:
+                last = h["sort"]
+                if h["_id"] in recent:
+                    continue
+                recent[h["_id"]] = int(h["sort"][0])
+                out.append((h["_id"], h["_source"]))
+            if len(hits) < cfg["batch_size"]:
+                break
+            body["search_after"] = hits[-1]["sort"]
+        return last
+
+    def fetch(self):
+        """New alerts, oldest first, each alert only once.
+
+        Main read: continues exactly after the last position (timestamp + alert id), so it always progresses.
+        Late check: alerts can be indexed a little after newer ones; the overlap_seconds before the position
+        are re-scanned and anything not seen yet is picked up."""
+        cfg = self.cfg
+        st = self.state
+        recent = {i: t for i, t in st.get("recent_ids", [])}
+        out = []
+        cp_ms, cp_id = st.get("checkpoint_ms"), st.get("checkpoint_id")
+        if cp_ms is None:
+            since = _ms(self.now() - timedelta(minutes=cfg["start_lookback_minutes"]))
+            last = self._scan([{"range": {"@timestamp": {"gte": since, "format": "epoch_millis"}}}],
+                              None, recent, out)
+        else:
+            cp_ms = int(cp_ms)
+            self._scan([{"range": {"@timestamp": {"gte": cp_ms - cfg["overlap_seconds"] * 1000,
+                                                  "lte": cp_ms, "format": "epoch_millis"}}}],
+                       None, recent, out)
+            last = self._scan([{"range": {"@timestamp": {"gte": cp_ms, "format": "epoch_millis"}}}],
+                              [cp_ms, cp_id or ""], recent, out)
+        position = (int(last[0]), str(last[1])) if last else ((cp_ms, cp_id) if cp_ms is not None else None)
+        if position:
+            keep_from = position[0] - cfg["overlap_seconds"] * 1000
+            recent = {i: t for i, t in recent.items() if t >= keep_from}
+            if len(recent) > MAX_RECENT_IDS:
+                recent = dict(sorted(recent.items(), key=lambda kv: kv[1])[-MAX_RECENT_IDS:])
+        return out, position, recent
+
+    def run_once(self):
+        alerts, position, recent = self.fetch()
+        kept = skipped_bad = 0
+        for alert_id, alert in alerts:
+            if not A.keep(alert, self.cfg):
+                continue
+            try:
+                self.corr.add(alert_id, alert)
+                kept += 1
+            except (KeyError, TypeError, ValueError) as e:
+                skipped_bad += 1
+                log.warning("skipped malformed alert %s: %s", alert_id, e)
+        now = self.now()
+        self.corr.close_quiet(now)
+        changed = self.corr.take_changed()
+        self.store.save_incidents(changed, now)      # incidents first: a crash before the state save
+        st = self.state                               # only means re-reading the same alerts
+        if position is not None:
+            st["checkpoint_ms"], st["checkpoint_id"] = position
+            st["checkpoint"] = A.iso(datetime.fromtimestamp(position[0] / 1000, tz=timezone.utc))
+        st["recent_ids"] = [[i, t] for i, t in recent.items()]
+        st["alerts_read_total"] = st.get("alerts_read_total", 0) + len(alerts)
+        st["alerts_triaged_total"] = st.get("alerts_triaged_total", 0) + kept
+        st["open_incidents"] = len(self.corr.open)
+        st["last_run"] = st["last_ok"] = A.iso(now)
+        st["last_error"] = None
+        st["version"] = __version__
+        self.store.save_state(st)
+        stats = {"read": len(alerts), "triaged": kept, "malformed": skipped_bad,
+                 "saved": len(changed), "open": len(self.corr.open)}
+        log.info("cycle: %s", json.dumps(stats))
+        return stats
+
+    def record_error(self, err):
+        self.state["last_run"] = A.iso(self.now())
+        self.state["last_error"] = str(err)[:500]
+        try:
+            self.store.save_state(self.state)
+        except IndexerError:
+            pass    # the indexer itself is the problem; the log has it
+
+
+def build(cfg):
+    ix = Indexer(cfg["indexer_url"], cfg["indexer_user"], read_password(cfg), cfg["ca_file"])
+    return Triage(cfg, ix)
+
+
+def run_forever(cfg):
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+    t = build(cfg)
+    delay = cfg["poll_seconds"]
+    started = False
+    while not stop.is_set():
+        try:
+            if not started:
+                t.start()
+                started = True
+            t.run_once()
+            delay = cfg["poll_seconds"]
+        except IndexerError as e:
+            # Indexer down/restarting (e.g. during a server deploy): keep running, back off up to 5 min
+            log.error("%s - retrying in %ds", e, delay)
+            if started:
+                t.record_error(e)
+            stop.wait(delay)
+            delay = min(delay * 2, 300)
+            continue
+        stop.wait(cfg["poll_seconds"])
+    log.info("stopped")
+
+
+def status(cfg, max_age):
+    """For health checks: exit 0 if the last successful cycle is recent enough."""
+    t = build(cfg)
+    try:
+        st = t.store.load_state()
+    except IndexerError as e:
+        print(json.dumps({"error": str(e)}, indent=2))
+        return 2
+    age = state_age_seconds(st, utcnow())
+    info = {k: st.get(k) for k in ("version", "last_ok", "last_error", "checkpoint", "open_incidents",
+                                  "alerts_read_total", "alerts_triaged_total")}
+    info["age_seconds"] = None if age is None else round(age)
+    print(json.dumps(info, indent=2))
+    return 0 if age is not None and age <= max_age else 1

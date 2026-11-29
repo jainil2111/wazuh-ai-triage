@@ -1,0 +1,12 @@
+{
+  "indexer_url": "https://192.168.11.21:9200",
+  "indexer_user": "ai-triage",
+  "indexer_password_file": "/etc/wazuh-ai-triage/indexer.pass",
+  "ca_file": "/etc/wazuh-ai-triage/root-ca.pem",
+  "min_level": 7,
+  "exclude_rule_ids": [],
+  "exclude_groups": [],
+  "quiet_minutes": 5,
+  "max_incident_minutes": 60,
+  "poll_seconds": 60
+}
