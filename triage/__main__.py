@@ -12,6 +12,8 @@ def main(argv=None):
     p.add_argument("--config", default="/etc/wazuh-ai-triage/config.json")
     p.add_argument("--once", action="store_true", help="run one cycle and exit")
     p.add_argument("--status", action="store_true", help="print the service state; exit 1 if it is stale")
+    p.add_argument("--llm-check", action="store_true",
+                   help="check the LLM API key and models (no tokens spent); exit 1 on a problem")
     p.add_argument("--max-age", type=int, default=180, help="with --status: seconds a heartbeat may be old")
     p.add_argument("--version", action="version", version=__version__)
     a = p.parse_args(argv)
@@ -20,6 +22,8 @@ def main(argv=None):
     cfg = config.load(a.config)
     if a.status:
         return service.status(cfg, a.max_age)
+    if a.llm_check:
+        return service.llm_check(cfg)
     if a.once:
         t = service.build(cfg)
         t.start()

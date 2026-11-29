@@ -31,20 +31,64 @@ def _pick(doc, fields):
     return out
 
 
-def _matches(doc, q):
+DATE_FIELDS = {"@timestamp", "first_seen", "last_seen", "created_at", "updated_at", "ai.next_try",
+               "ai.triaged_at"}
+
+
+def _val(doc, field):
+    v = get(doc, field)
+    if field in DATE_FIELDS and v is not None:
+        return int(parse_ts(v).timestamp() * 1000)
+    return v
+
+
+def _bound(field, b):
+    if field in DATE_FIELDS and isinstance(b, str):
+        return int(parse_ts(b).timestamp() * 1000)
+    return b
+
+
+def _values(v):
+    return v if isinstance(v, list) else [v]
+
+
+def _matches(doc, q, doc_id=None):
     if not q:
         return True
+    if "match_all" in q:
+        return True
     if "bool" in q:
-        return all(_matches(doc, f) for f in q["bool"].get("filter", []))
+        b = q["bool"]
+        if not all(_matches(doc, f, doc_id) for f in b.get("filter", []) + b.get("must", [])):
+            return False
+        if any(_matches(doc, f, doc_id) for f in b.get("must_not", [])):
+            return False
+        should = b.get("should", [])
+        if should:
+            need = b.get("minimum_should_match", 0 if (b.get("filter") or b.get("must")) else 1)
+            if sum(_matches(doc, f, doc_id) for f in should) < need:
+                return False
+        return True
     if "term" in q:
         (field, value), = q["term"].items()
-        return get(doc, field) == value
+        if isinstance(value, dict):
+            value = value["value"]
+        return value in _values(get(doc, field))
+    if "terms" in q:
+        (field, values), = q["terms"].items()
+        return any(v in values for v in _values(get(doc, field)))
+    if "exists" in q:
+        return get(doc, q["exists"]["field"]) not in (None, [], {})
+    if "ids" in q:
+        return doc_id in q["ids"]["values"]
     if "range" in q:
         (field, cond), = q["range"].items()
-        v = _ts_ms(doc) if field == "@timestamp" else get(doc, field)
+        v = _val(doc, field)
         if v is None:
             return False
-        return all(v >= cond[op] if op == "gte" else True for op in cond if op in ("gte",))
+        ops = {"gte": lambda a, b: a >= b, "gt": lambda a, b: a > b,
+               "lte": lambda a, b: a <= b, "lt": lambda a, b: a < b}
+        return all(ops[op](v, _bound(field, cond[op])) for op in cond if op in ops)
     raise ValueError(f"fake indexer: unsupported query {q}")
 
 
@@ -54,6 +98,9 @@ class FakeIndexer:
         self.users = {user: password}      # tests may add more (e.g. an admin)
         self.down = False          # simulate an outage (HTTP 503)
         self.requests = []
+        self.seq = {}              # (index, id) -> seq_no, for optimistic concurrency
+        self.mappings = {}         # index -> list of mapping bodies received
+        self.reject_aggs = False   # simulate a template where a field cannot be aggregated (HTTP 400)
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -81,10 +128,12 @@ class FakeIndexer:
                 self.user = base64.b64decode(auth[6:]).decode().split(":", 1)[0]
                 n = int(self.headers.get("Content-Length") or 0)
                 raw = self.rfile.read(n) if n else b""
-                path = urlparse(self.path).path
-                parts = [p for p in path.split("/") if p]
+                u = urlparse(self.path)
+                parts = [p for p in u.path.split("/") if p]
+                from urllib.parse import parse_qs
+                qs = {k: v[0] for k, v in parse_qs(u.query).items()}
                 try:
-                    code, body = fake.route(self.command, parts, raw, self.user)
+                    code, body = fake.route(self.command, parts, raw, self.user, qs)
                 except ValueError as e:
                     code, body = 400, {"error": str(e)}
                 self._send(code, body)
@@ -112,7 +161,16 @@ class FakeIndexer:
         return self.indices.get(index, {})
 
     # -- REST
-    def route(self, method, parts, raw, user=None):
+    def _bump(self, idx, doc_id):
+        self.seq[(idx, doc_id)] = self.seq.get((idx, doc_id), -1) + 1
+
+    def route(self, method, parts, raw, user=None, qs=None):
+        qs = qs or {}
+        if method == "PUT" and len(parts) == 2 and parts[1] == "_mapping":
+            if parts[0] not in self.indices:
+                return 404, {"error": "no such index"}
+            self.mappings.setdefault(parts[0], []).append(json.loads(raw))
+            return 200, {"acknowledged": True}
         if method == "HEAD" and len(parts) == 1:
             return (200, None) if parts[0] in self.indices else (404, None)
         if method == "PUT" and len(parts) == 1:
@@ -126,9 +184,15 @@ class FakeIndexer:
                 d = self.indices.get(idx, {}).get(doc_id)
                 return (200, {"found": True, "_source": d}) if d is not None else (404, {"found": False})
             if method == "PUT":
+                if "if_seq_no" in qs:
+                    exists = doc_id in self.indices.get(idx, {})
+                    cur = self.seq.get((idx, doc_id), 0 if exists else None)
+                    if cur is None or int(qs["if_seq_no"]) != cur or int(qs.get("if_primary_term", -1)) != 1:
+                        return 409, {"error": {"type": "version_conflict_engine_exception"}}
                 if idx not in self.indices:
                     self.indices[idx] = {}
                 self.indices[idx][doc_id] = json.loads(raw)
+                self._bump(idx, doc_id)
                 return 200, {"result": "updated"}
         if parts == ["_bulk"] and method == "POST":
             lines = [json.loads(l) for l in raw.decode().splitlines() if l.strip()]
@@ -136,6 +200,7 @@ class FakeIndexer:
             for action, doc in zip(lines[::2], lines[1::2]):
                 meta = action["index"]
                 self.indices.setdefault(meta["_index"], {})[meta["_id"]] = doc
+                self._bump(meta["_index"], meta["_id"])
                 items.append({"index": {"_id": meta["_id"], "status": 200}})
             return 200, {"errors": False, "items": items}
         if len(parts) == 2 and parts[1] == "_search" and method == "POST":
@@ -147,17 +212,43 @@ class FakeIndexer:
         for name, docs in self.indices.items():
             if fnmatch.fnmatch(name, pattern):
                 for doc_id, doc in docs.items():
-                    if _matches(doc, body.get("query")):
+                    if _matches(doc, body.get("query"), doc_id):
                         hits.append({"_index": name, "_id": doc_id, "_source": doc})
         sort = body.get("sort")
         if sort:
+            (first, spec), = sort[0].items()
+            if first == "@timestamp" and len(sort) > 1:      # the service's paging sort: [time, id]
+                for h in hits:
+                    h["sort"] = [_ts_ms(h["_source"]), str(h["_source"].get("id", ""))]
+                hits.sort(key=lambda h: h["sort"])
+                if "search_after" in body:
+                    sa = [int(body["search_after"][0]), str(body["search_after"][1])]
+                    hits = [h for h in hits if h["sort"] > sa]
+            else:
+                for s in reversed(sort):                      # stable multi-key sort
+                    (f, sp), = s.items()
+                    rev = sp.get("order") == "desc"
+                    hits.sort(key=lambda h: (_val(h["_source"], f) is None, _val(h["_source"], f) or 0),
+                              reverse=rev)
+        total = len(hits)
+        aggs = {}
+        for name, a in (body.get("aggs") or {}).items():
+            if self.reject_aggs:
+                raise ValueError("fake indexer: field is not aggregatable")
+            field = a["terms"]["field"]
+            counts = {}
             for h in hits:
-                h["sort"] = [_ts_ms(h["_source"]), str(h["_source"].get("id", ""))]
-            hits.sort(key=lambda h: h["sort"])
-            if "search_after" in body:
-                sa = [int(body["search_after"][0]), str(body["search_after"][1])]
-                hits = [h for h in hits if h["sort"] > sa]
+                for v in _values(get(h["_source"], field)):
+                    if v is not None:
+                        counts[v] = counts.get(v, 0) + 1
+            top = sorted(counts.items(), key=lambda kv: (-kv[1], str(kv[0])))[: a["terms"].get("size", 10)]
+            aggs[name] = {"buckets": [{"key": k, "doc_count": c} for k, c in top]}
         hits = hits[: body.get("size", 10)]
+        if body.get("seq_no_primary_term"):
+            hits = [dict(h, _seq_no=self.seq.get((h["_index"], h["_id"]), 0), _primary_term=1) for h in hits]
         if "_source" in body:
             hits = [dict(h, _source=_pick(h["_source"], body["_source"])) for h in hits]
-        return {"hits": {"total": {"value": len(hits)}, "hits": hits}}
+        out = {"hits": {"total": {"value": total}, "hits": hits}}
+        if aggs:
+            out["aggregations"] = aggs
+        return out

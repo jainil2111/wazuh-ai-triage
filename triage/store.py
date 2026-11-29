@@ -31,13 +31,38 @@ INCIDENTS_INDEX = {
             "mitre": {"properties": {"ids": {"type": "keyword"}, "tactics": {"type": "keyword"}}},
             "users": {"type": "keyword"},
             "alert_ids": {"type": "keyword"},
-            "ai": {"properties": {"verdict": {"type": "keyword"}, "confidence": {"type": "float"},
-                                  "reasoning": {"type": "text"}}},
+            "ai": {"properties": None},     # AI_MAPPING below, also added to indices created by older versions
             "created_at": {"type": "date"},
             "updated_at": {"type": "date"},
         },
     },
 }
+
+AI_MAPPING = {
+    "state": {"type": "keyword"},            # pending (no field yet) | done | deferred | error | failed | skipped
+    "verdict": {"type": "keyword"},          # true_positive | false_positive | needs_review
+    "confidence": {"type": "float"},
+    "summary": {"type": "text"},
+    "reasoning": {"type": "text"},
+    "key_evidence": {"type": "text"},
+    "recommended_actions": {"type": "text"},
+    "disagreement": {"type": "boolean"},
+    "guardrails": {"type": "text"},
+    "analyst": {"properties": {"model": {"type": "keyword"}, "verdict": {"type": "keyword"},
+                               "confidence": {"type": "float"}}},
+    "judge": {"properties": {"model": {"type": "keyword"}, "agrees": {"type": "boolean"},
+                             "verdict": {"type": "keyword"}, "confidence": {"type": "float"},
+                             "notes": {"type": "text"}}},
+    "pending_analyst": {"type": "object", "enabled": False},   # kept while waiting for the judge's budget
+    "attempts": {"type": "integer"},
+    "next_try": {"type": "date"},
+    "error": {"type": "text"},
+    "triaged_at": {"type": "date"},
+    "prompt_version": {"type": "keyword"},
+    "tokens": {"type": "integer"},
+    "pseudonymized": {"type": "boolean"},
+}
+INCIDENTS_INDEX["mappings"]["properties"]["ai"] = {"properties": AI_MAPPING}
 
 STATE_INDEX = {
     "settings": {"index": _SETTINGS},
@@ -53,6 +78,9 @@ class Store:
     def setup(self):
         self.ix.ensure_index(self.cfg["incidents_index"], INCIDENTS_INDEX)
         self.ix.ensure_index(self.cfg["state_index"], STATE_INDEX)
+        # Adding fields to an existing mapping is allowed and idempotent; it must happen before any document
+        # carries them, or the indexer would guess their types (text instead of keyword)
+        self.ix.put_mapping(self.cfg["incidents_index"], {"properties": {"ai": {"properties": AI_MAPPING}}})
 
     def load_open(self):
         r = self.ix.search(self.cfg["incidents_index"],
@@ -68,6 +96,36 @@ class Store:
         self.ix.bulk_put(self.cfg["incidents_index"], docs)
         for inc in incidents:
             inc.dirty = False
+
+    def ai_queue(self, now, size):
+        """Ready incidents waiting for a verdict: never analysed, or due for a retry. Most severe first."""
+        due = {"bool": {"filter": [{"terms": {"ai.state": ["deferred", "error"]}},
+                                   {"range": {"ai.next_try": {"lte": A.iso(now)}}}]}}
+        never = {"bool": {"must_not": [{"exists": {"field": "ai.state"}}]}}
+        r = self.ix.search(self.cfg["incidents_index"], {
+            "size": size, "seq_no_primary_term": True,
+            "query": {"bool": {"filter": [{"term": {"status": "ready"}}],
+                               "should": [never, due], "minimum_should_match": 1}},
+            "sort": [{"max_level": {"order": "desc"}}, {"last_seen": {"order": "desc"}}],
+        })
+        return r.get("hits", {}).get("hits", [])
+
+    def save_ai(self, hit, ai, now):
+        """Write the AI result into the incident, unless someone changed the incident since it was read."""
+        doc = dict(hit["_source"], ai=ai, updated_at=A.iso(now))
+        return self.ix.put_doc_if(self.cfg["incidents_index"], hit["_id"], doc,
+                                  hit.get("_seq_no"), hit.get("_primary_term"))
+
+    def past_verdicts(self, agent_id, category, exclude_id, size=5):
+        r = self.ix.search(self.cfg["incidents_index"], {
+            "size": size,
+            "_source": ["incident_id", "last_seen", "summary", "ai.verdict", "ai.confidence"],
+            "query": {"bool": {"filter": [{"term": {"agent.id": agent_id}}, {"term": {"category": category}},
+                                          {"term": {"ai.state": "done"}}],
+                               "must_not": [{"ids": {"values": [exclude_id]}}]}},
+            "sort": [{"last_seen": {"order": "desc"}}],
+        })
+        return [h["_source"] for h in r.get("hits", {}).get("hits", [])]
 
     def load_state(self):
         return self.ix.get_doc(self.cfg["state_index"], STATE_ID) or {}

@@ -9,9 +9,11 @@ from datetime import datetime, timedelta, timezone
 
 from . import __version__
 from . import alerts as A
-from .config import read_password
+from .analyze import Analyzer
+from .config import read_llm_key, read_password
 from .correlate import Correlator
 from .indexer import Indexer, IndexerError
+from .llm import Budget, ChatClient, LLMError
 from .store import Store, state_age_seconds
 
 log = logging.getLogger("triage")
@@ -33,18 +35,30 @@ def _ms(dt):
 
 
 class Triage:
-    def __init__(self, cfg, indexer, now=utcnow):
+    def __init__(self, cfg, indexer, now=utcnow, llm_client=None, wall_clock=time.time):
         self.cfg = cfg
         self.ix = indexer
         self.store = Store(indexer, cfg)
         self.now = now
         self.corr = None
         self.state = {}
+        self.llm_client = llm_client
+        self.wall_clock = wall_clock
+        self.analyzer = None
+
+    def llm_enabled(self):
+        return bool((self.cfg.get("llm") or {}).get("enabled"))
 
     def start(self):
         self.store.setup()
         self.state = self.store.load_state()
         self.corr = Correlator(self.cfg, self.store.load_open())
+        if self.llm_enabled():
+            llm = self.cfg["llm"]
+            limits = {llm[r]["model"]: {k: llm[r][k] for k in ("rpm", "rpd", "tpm", "tpd")}
+                      for r in ("analyst", "judge")}
+            budget = Budget(limits, llm["budget_fraction"], self.state.get("llm_usage"), clock=self.wall_clock)
+            self.analyzer = Analyzer(self.cfg, self.ix, self.store, self.llm_client, budget, self.now)
         log.info("started: %d open incident(s) restored, checkpoint %s",
                  len(self.corr.open), self.state.get("checkpoint") or "none (first start)")
 
@@ -121,6 +135,7 @@ class Triage:
         changed = self.corr.take_changed()
         self.store.save_incidents(changed, now)      # incidents first: a crash before the state save
         st = self.state                               # only means re-reading the same alerts
+        ai_stats = self._analyse()
         if position is not None:
             st["checkpoint_ms"], st["checkpoint_id"] = position
             st["checkpoint"] = A.iso(datetime.fromtimestamp(position[0] / 1000, tz=timezone.utc))
@@ -131,11 +146,39 @@ class Triage:
         st["last_run"] = st["last_ok"] = A.iso(now)
         st["last_error"] = None
         st["version"] = __version__
+        if self.analyzer:
+            st["llm_usage"] = self.analyzer.budget.usage()
+            llm = self.cfg["llm"]
+            st["llm_models"] = {r: {"model": llm[r]["model"], "rpd": llm[r]["rpd"], "tpd": llm[r]["tpd"],
+                                    "budget_fraction": llm["budget_fraction"]} for r in ("analyst", "judge")}
+            st["llm_last_error"] = self.analyzer.last_error
+            for k, v in (ai_stats or {}).items():
+                st[f"ai_{k}_total"] = st.get(f"ai_{k}_total", 0) + v
+        st["llm_enabled"] = self.analyzer is not None
         self.store.save_state(st)
         stats = {"read": len(alerts), "triaged": kept, "malformed": skipped_bad,
                  "saved": len(changed), "open": len(self.corr.open)}
+        if ai_stats is not None:
+            stats["ai"] = ai_stats
         log.info("cycle: %s", json.dumps(stats))
         return stats
+
+    def _analyse(self):
+        """AI verdicts for ready incidents. A failure here never stops the grouping; only an indexer outage
+        is passed on (the whole cycle is then retried)."""
+        if not self.analyzer:
+            return None
+        try:
+            return self.analyzer.run()
+        except IndexerError as e:
+            if e.status == 0 or e.status >= 500:
+                raise
+            self.analyzer.last_error = str(e)[:300]
+            log.error("AI analysis skipped this cycle: %s", e)
+        except Exception as e:      # a bug in the analysis must not stop alert grouping
+            self.analyzer.last_error = f"{type(e).__name__}: {e}"[:300]
+            log.exception("AI analysis failed this cycle")
+        return {"analysed": 0, "deferred": 0, "errors": 0, "skipped": 0, "conflicts": 0}
 
     def record_error(self, err):
         self.state["last_run"] = A.iso(self.now())
@@ -146,9 +189,32 @@ class Triage:
             pass    # the indexer itself is the problem; the log has it
 
 
-def build(cfg):
+def build(cfg, with_llm=True):
     ix = Indexer(cfg["indexer_url"], cfg["indexer_user"], read_password(cfg), cfg["ca_file"])
-    return Triage(cfg, ix)
+    client = None
+    llm = cfg.get("llm") or {}
+    if with_llm and llm.get("enabled"):
+        client = ChatClient(llm["base_url"], read_llm_key(llm), llm["timeout_seconds"],
+                            force_ipv4=llm["force_ipv4"])
+    return Triage(cfg, ix, llm_client=client)
+
+
+def llm_check(cfg):
+    """For the deploy: the API key works and both models exist. GET /models only, no tokens are spent."""
+    llm = cfg.get("llm") or {}
+    if not llm.get("enabled"):
+        print(json.dumps({"llm": "disabled"}))
+        return 0
+    try:
+        models = ChatClient(llm["base_url"], read_llm_key(llm), llm["timeout_seconds"],
+                            force_ipv4=llm["force_ipv4"]).models()
+    except (LLMError, OSError) as e:
+        print(json.dumps({"error": str(e)}))
+        return 1
+    need = [llm[r]["model"] for r in ("analyst", "judge")]
+    missing = [m for m in need if m not in models]
+    print(json.dumps({"base_url": llm["base_url"], "models": need, "missing": missing}))
+    return 1 if missing else 0
 
 
 def run_forever(cfg):
@@ -179,7 +245,7 @@ def run_forever(cfg):
 
 def status(cfg, max_age):
     """For health checks: exit 0 if the last successful cycle is recent enough."""
-    t = build(cfg)
+    t = build(cfg, with_llm=False)
     try:
         st = t.store.load_state()
     except IndexerError as e:
@@ -187,7 +253,8 @@ def status(cfg, max_age):
         return 2
     age = state_age_seconds(st, utcnow())
     info = {k: st.get(k) for k in ("version", "last_ok", "last_error", "checkpoint", "open_incidents",
-                                  "alerts_read_total", "alerts_triaged_total")}
+                                  "alerts_read_total", "alerts_triaged_total", "llm_enabled", "llm_usage",
+                                  "llm_last_error", "ai_analysed_total", "ai_deferred_total", "ai_errors_total")}
     info["age_seconds"] = None if age is None else round(age)
     print(json.dumps(info, indent=2))
     return 0 if age is not None and age <= max_age else 1

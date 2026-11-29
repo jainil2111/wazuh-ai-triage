@@ -54,6 +54,22 @@ class Indexer:
     def put_doc(self, index, doc_id, doc, refresh=False):
         return self.request("PUT", f"/{index}/_doc/{doc_id}" + ("?refresh=true" if refresh else ""), doc)
 
+    def put_doc_if(self, index, doc_id, doc, seq_no, primary_term):
+        """Optimistic write: False if the document changed since it was read (HTTP 409), True if written."""
+        q = "?refresh=true"
+        if seq_no is not None and primary_term is not None:
+            q += f"&if_seq_no={int(seq_no)}&if_primary_term={int(primary_term)}"
+        try:
+            self.request("PUT", f"/{index}/_doc/{doc_id}{q}", doc)
+        except IndexerError as e:
+            if e.status == 409:
+                return False
+            raise
+        return True
+
+    def put_mapping(self, index, body):
+        return self.request("PUT", f"/{index}/_mapping", body)
+
     def bulk_put(self, index, docs):
         """docs: list of (id, doc). One request; raises if any document failed."""
         if not docs:

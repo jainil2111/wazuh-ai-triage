@@ -5,8 +5,17 @@
   "ca_file": "/etc/wazuh-ai-triage/root-ca.pem",
   "min_level": 7,
   "exclude_rule_ids": [],
-  "exclude_groups": [],
+  "exclude_groups": ["sca"],
   "quiet_minutes": 5,
   "max_incident_minutes": 60,
-  "poll_seconds": 60
+  "poll_seconds": 60,
+  "llm": {
+    "enabled": true,
+    "base_url": "https://api.groq.com/openai/v1",
+    "api_key_file": "/etc/wazuh-ai-triage/llm.key",
+    "force_ipv4": true,
+    "analyst": {"model": "openai/gpt-oss-120b"},
+    "judge": {"model": "openai/gpt-oss-20b"},
+    "known_entities": {"wazuh-ai-triage": "service account created by the lab's AI triage deployment"}
+  }
 }

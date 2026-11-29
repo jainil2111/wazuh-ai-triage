@@ -1,5 +1,5 @@
 [Unit]
-Description=Wazuh AI triage (groups Wazuh alerts into incidents)
+Description=Wazuh AI triage (groups Wazuh alerts into incidents and gives each an advisory AI verdict)
 Documentation=https://github.com/jainil2111/wazuh-ai-triage
 After=network-online.target wazuh-indexer.service
 Wants=network-online.target

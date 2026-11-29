@@ -1,3 +1,3 @@
-"""Wazuh AI triage: groups Wazuh alerts into incidents (an AI verdict per incident comes in a later phase)."""
+"""Wazuh AI triage: groups Wazuh alerts into incidents and gives each an advisory AI verdict."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
